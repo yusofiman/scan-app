@@ -1,0 +1,15 @@
+[package]
+name = "scan-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.38"
+image = { version = "0.25", default-features = false, features = ["png"] }
+nokhwa = { version = "0.10", features = ["input-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = "0.30"
+
+[profile.dev]
+opt-level = 1
