@@ -57,6 +57,7 @@
 <div class="bar">
   <button id="capture" class="primary">Jetzt aufnehmen</button>
   <select id="format" aria-label="Dateiformat">
+    <option value="auto" selected>Auto-Erkennung</option>
     <option value="pdf">PDF</option>
     <option value="jpg">JPG</option>
   </select>
@@ -94,6 +95,24 @@
   let armed = true;            // false until the paper is removed after a capture
 
   function setStatus(t) { statusEl.textContent = t; }
+
+  // Guesses what a captured page holds: a text document is mostly bright paper with little colour;
+  // a photo has colour or mid-tones. Thresholds are estimates, not tested on real scans.
+  function classify(b) {
+    wctx.drawImage(video, 0, 0, work.width, work.height);
+    const d = wctx.getImageData(b.x0, b.y0, b.x1 - b.x0 + 1, b.y1 - b.y0 + 1).data;
+    let n = 0, dark = 0, bright = 0, colour = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      const r = d[i], g = d[i + 1], bl = d[i + 2];
+      const lum = (r * 3 + g * 4 + bl) >> 3;
+      n++;
+      if (lum < 110) dark++;
+      if (lum > 170) bright++;
+      colour += Math.max(r, g, bl) - Math.min(r, g, bl);
+    }
+    const isDoc = n > 0 && bright / n > 0.5 && colour / n < 35 && dark / n < 0.3;
+    return isDoc ? 'doc' : 'photo';
+  }
 
   // Builds a PDF with one JPEG image per page (DCTDecode). Page size follows the image, 595 pt wide.
   function buildPdf(pages) {
@@ -206,10 +225,11 @@
   }
 
   async function addPage(b) {
+    const kind = classify(b);
     const page = await cropFullRes(b);
     if (!page) return;
     const url = URL.createObjectURL(page.blob);
-    pages.push({ ...page, url });
+    pages.push({ ...page, url, kind });
     const img = new Image();
     img.src = url;
     pagesEl.appendChild(img);
@@ -297,7 +317,12 @@
   saveBtn.addEventListener('click', async () => {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     let files;
-    if (formatSel.value === 'pdf') {
+    const docs = pages.filter(p => p.kind === 'doc').length;
+    const usePdf = formatSel.value === 'pdf' || (formatSel.value === 'auto' && docs * 2 >= pages.length);
+    if (formatSel.value === 'auto') {
+      setStatus(`Erkannt: ${docs} Dokument(e), ${pages.length - docs} Foto(s) → ${usePdf ? 'PDF' : 'JPG'}`);
+    }
+    if (usePdf) {
       const jpegs = await Promise.all(pages.map(async p => ({ jpeg: new Uint8Array(await p.blob.arrayBuffer()), w: p.w, h: p.h })));
       files = [new File([buildPdf(jpegs)], `scan-${stamp}.pdf`, { type: 'application/pdf' })];
     } else {
