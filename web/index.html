@@ -19,6 +19,7 @@
   header h1 { font-size: 20px; margin: 0; }
   button { font: inherit; border: 0; border-radius: 12px; padding: 12px 16px; background: #2c2c2e; color: #fff; }
   button:disabled { opacity: .4; }
+  select { font: inherit; border: 0; border-radius: 12px; padding: 12px 10px; background: #2c2c2e; color: #fff; }
   button.primary { background: #0066cc; font-weight: 600; }
   button.toggle-on { background: #30d158; color: #000; }
   #stage { position: relative; flex: 1; min-height: 0; margin: 0 12px; border-radius: 14px; overflow: hidden; background: #111; }
@@ -55,6 +56,10 @@
 <div id="pages"></div>
 <div class="bar">
   <button id="capture" class="primary">Jetzt aufnehmen</button>
+  <select id="format" aria-label="Dateiformat">
+    <option value="pdf">PDF</option>
+    <option value="jpg">JPG</option>
+  </select>
   <button id="save" disabled>Speichern (0)</button>
   <button id="clear" disabled>Leeren</button>
 </div>
@@ -75,6 +80,7 @@
   const saveBtn = document.getElementById('save');
   const clearBtn = document.getElementById('clear');
   const startBox = document.getElementById('start');
+  const formatSel = document.getElementById('format');
 
   const THRESHOLD = 150;       // brightness (0-255) that counts as paper
   const STILL_MS = 1500;       // how long the page must stay still
@@ -88,6 +94,44 @@
   let armed = true;            // false until the paper is removed after a capture
 
   function setStatus(t) { statusEl.textContent = t; }
+
+  // Builds a PDF with one JPEG image per page (DCTDecode). Page size follows the image, 595 pt wide.
+  function buildPdf(pages) {
+    const enc = new TextEncoder();
+    const chunks = [];
+    const offsets = [];
+    let len = 0;
+    const push = x => {
+      const u = typeof x === 'string' ? enc.encode(x) : x;
+      chunks.push(u);
+      len += u.length;
+    };
+    push('%PDF-1.4\n');
+    const n = pages.length;
+    const N = 3 * n + 2;               // last object number
+    const kids = pages.map((_, i) => `${3 + 3 * i} 0 R`).join(' ');
+    offsets[1] = len; push(`1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n`);
+    offsets[2] = len; push(`2 0 obj\n<< /Type /Pages /Kids [${kids}] /Count ${n} >>\nendobj\n`);
+    pages.forEach((p, i) => {
+      const pg = 3 + 3 * i, ct = pg + 1, im = pg + 2;
+      const H = (595 * p.h / p.w).toFixed(2);
+      const content = `q 595 0 0 ${H} 0 0 cm /Im Do Q`;
+      offsets[pg] = len;
+      push(`${pg} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 ${H}] /Resources << /XObject << /Im ${im} 0 R >> >> /Contents ${ct} 0 R >>\nendobj\n`);
+      offsets[ct] = len;
+      push(`${ct} 0 obj\n<< /Length ${content.length} >>\nstream\n${content}\nendstream\nendobj\n`);
+      offsets[im] = len;
+      push(`${im} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${p.w} /Height ${p.h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.jpeg.length} >>\nstream\n`);
+      push(p.jpeg);
+      push(`\nendstream\nendobj\n`);
+    });
+    const xref = len;
+    let table = `xref\n0 ${N + 1}\n0000000000 65535 f \n`;
+    for (let i = 1; i <= N; i++) table += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+    push(table);
+    push(`trailer\n<< /Size ${N + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+    return new Blob(chunks, { type: 'application/pdf' });
+  }
 
   function updateButtons() {
     saveBtn.disabled = pages.length === 0;
@@ -154,7 +198,7 @@
     const c = document.createElement('canvas');
     c.width = w; c.height = h;
     c.getContext('2d').drawImage(video, x, y, w, h, 0, 0, w, h);
-    return new Promise(res => c.toBlob(res, 'image/png'));
+    return new Promise(res => c.toBlob(blob => res(blob && { blob, w, h }), 'image/jpeg', 0.92));
   }
 
   function fullFrameBox() {
@@ -162,10 +206,10 @@
   }
 
   async function addPage(b) {
-    const blob = await cropFullRes(b);
-    if (!blob) return;
-    const url = URL.createObjectURL(blob);
-    pages.push({ blob, url });
+    const page = await cropFullRes(b);
+    if (!page) return;
+    const url = URL.createObjectURL(page.blob);
+    pages.push({ ...page, url });
     const img = new Image();
     img.src = url;
     pagesEl.appendChild(img);
@@ -252,7 +296,13 @@
 
   saveBtn.addEventListener('click', async () => {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const files = pages.map((p, i) => new File([p.blob], `scan-${stamp}-${i + 1}.png`, { type: 'image/png' }));
+    let files;
+    if (formatSel.value === 'pdf') {
+      const jpegs = await Promise.all(pages.map(async p => ({ jpeg: new Uint8Array(await p.blob.arrayBuffer()), w: p.w, h: p.h })));
+      files = [new File([buildPdf(jpegs)], `scan-${stamp}.pdf`, { type: 'application/pdf' })];
+    } else {
+      files = pages.map((p, i) => new File([p.blob], `scan-${stamp}-${i + 1}.jpg`, { type: 'image/jpeg' }));
+    }
     // iPhone: the share sheet lets you save to Dateien (Files) or send them on.
     if (navigator.canShare && navigator.canShare({ files })) {
       try {
