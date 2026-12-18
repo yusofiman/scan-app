@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Scan">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<title>Scan</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; color: #fff;
+    font-family: -apple-system, system-ui, "Segoe UI", sans-serif; }
+  body { display: flex; flex-direction: column; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; }
+  header h1 { font-size: 20px; margin: 0; }
+  button { font: inherit; border: 0; border-radius: 12px; padding: 12px 16px; background: #2c2c2e; color: #fff; }
+  button:disabled { opacity: .4; }
+  button.primary { background: #0066cc; font-weight: 600; }
+  button.toggle-on { background: #30d158; color: #000; }
+  #stage { position: relative; flex: 1; min-height: 0; margin: 0 12px; border-radius: 14px; overflow: hidden; background: #111; }
+  #video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  #outline { position: absolute; border: 3px solid #50dc78; border-radius: 6px; pointer-events: none; display: none; }
+  #hint { padding: 10px 16px 0; font-size: 15px; min-height: 40px; }
+  #status { padding: 0 16px; font-size: 13px; color: #c7c7cc; min-height: 18px; }
+  #pages { display: flex; gap: 8px; overflow-x: auto; padding: 8px 16px; min-height: 92px; }
+  #pages img { height: 80px; border-radius: 6px; flex: none; background: #222; }
+  .bar { display: flex; gap: 8px; padding: 0 16px 12px; }
+  .bar button { flex: 1; }
+  #start { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    flex-direction: column; gap: 12px; background: #111; text-align: center; padding: 20px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Scan</h1>
+  <button id="auto" class="toggle-on">Automatisch</button>
+</header>
+
+<div id="stage">
+  <video id="video" playsinline muted autoplay></video>
+  <div id="outline"></div>
+  <div id="start">
+    <p>Die Kamera braucht deine Erlaubnis.</p>
+    <button id="startBtn" class="primary">Kamera starten</button>
+    <p id="camErr" style="font-size:13px;color:#c7c7cc"></p>
+  </div>
+</div>
+
+<div id="hint">Kamera wird gestartet…</div>
+<div id="status"></div>
+<div id="pages"></div>
+<div class="bar">
+  <button id="capture" class="primary">Jetzt aufnehmen</button>
+  <button id="save" disabled>Speichern (0)</button>
+  <button id="clear" disabled>Leeren</button>
+</div>
+
+<canvas id="work" width="320" height="240" hidden></canvas>
+
+<script>
+(() => {
+  const video = document.getElementById('video');
+  const outline = document.getElementById('outline');
+  const work = document.getElementById('work');
+  const wctx = work.getContext('2d', { willReadFrequently: true });
+  const hint = document.getElementById('hint');
+  const statusEl = document.getElementById('status');
+  const pagesEl = document.getElementById('pages');
+  const autoBtn = document.getElementById('auto');
+  const captureBtn = document.getElementById('capture');
+  const saveBtn = document.getElementById('save');
+  const clearBtn = document.getElementById('clear');
+  const startBox = document.getElementById('start');
+
+  const THRESHOLD = 150;       // brightness (0-255) that counts as paper
+  const STILL_MS = 1500;       // how long the page must stay still
+  const MOVE_TOL = 0.06;       // allowed change in position/size (fraction)
+
+  let autoOn = true;
+  let pages = [];              // { blob, url }
+  let box = null;              // current detected box in work-canvas coords
+  let stillSince = 0;
+  let lastBox = null;
+  let armed = true;            // false until the paper is removed after a capture
+
+  function setStatus(t) { statusEl.textContent = t; }
+
+  function updateButtons() {
+    saveBtn.disabled = pages.length === 0;
+    clearBtn.disabled = pages.length === 0;
+    saveBtn.textContent = `Speichern (${pages.length})`;
+  }
+
+  async function startCamera() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } },
+        audio: false,
+      });
+      video.srcObject = stream;
+      await video.play();
+      startBox.style.display = 'none';
+      hint.textContent = 'Lege ein Blatt flach vor die Kamera';
+      requestAnimationFrame(loop);
+    } catch (e) {
+      document.getElementById('camErr').textContent =
+        'Kamera nicht verfügbar: ' + e.name + '. Prüfe in den iPhone-Einstellungen, ob Safari Kamerazugriff hat.';
+    }
+  }
+
+  // Finds the brightest large rectangle in a downscaled frame.
+  function findPaper() {
+    const w = work.width, h = work.height;
+    wctx.drawImage(video, 0, 0, w, h);
+    const d = wctx.getImageData(0, 0, w, h).data;
+    const colCount = new Uint32Array(w);
+    const rowCount = new Uint32Array(h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        const lum = (d[i] * 3 + d[i + 1] * 4 + d[i + 2]) >> 3;
+        if (lum > THRESHOLD) { colCount[x]++; rowCount[y]++; }
+      }
+    }
+    // Ignore thin lines: keep only columns/rows where paper covers a fair share.
+    const minCol = h * 0.15, minRow = w * 0.15;
+    let x0 = -1, x1 = -1, y0 = -1, y1 = -1;
+    for (let x = 0; x < w; x++) if (colCount[x] > minCol) { if (x0 < 0) x0 = x; x1 = x; }
+    for (let y = 0; y < h; y++) if (rowCount[y] > minRow) { if (y0 < 0) y0 = y; y1 = y; }
+    if (x0 < 0 || y0 < 0) return null;
+    const area = (x1 - x0) * (y1 - y0);
+    const fraction = area / (w * h);
+    if (fraction < 0.12 || fraction > 0.95) return null;   // too small, or the whole view
+    return { x0, y0, x1, y1 };
+  }
+
+  function same(a, b) {
+    if (!a || !b) return false;
+    const dx = Math.abs(a.x0 - b.x0) / work.width, dy = Math.abs(a.y0 - b.y0) / work.height;
+    const dw = Math.abs((a.x1 - a.x0) - (b.x1 - b.x0)) / work.width;
+    const dh = Math.abs((a.y1 - a.y0) - (b.y1 - b.y0)) / work.height;
+    return dx < MOVE_TOL && dy < MOVE_TOL && dw < MOVE_TOL && dh < MOVE_TOL;
+  }
+
+  // Maps a box from the small canvas to the full camera frame and crops it.
+  function cropFullRes(b) {
+    const sx = video.videoWidth / work.width, sy = video.videoHeight / work.height;
+    const x = Math.floor(b.x0 * sx), y = Math.floor(b.y0 * sy);
+    const w = Math.floor((b.x1 - b.x0 + 1) * sx), h = Math.floor((b.y1 - b.y0 + 1) * sy);
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    c.getContext('2d').drawImage(video, x, y, w, h, 0, 0, w, h);
+    return new Promise(res => c.toBlob(res, 'image/png'));
+  }
+
+  function fullFrameBox() {
+    return { x0: 0, y0: 0, x1: work.width - 1, y1: work.height - 1 };
+  }
+
+  async function addPage(b) {
+    const blob = await cropFullRes(b);
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    pages.push({ blob, url });
+    const img = new Image();
+    img.src = url;
+    pagesEl.appendChild(img);
+    pagesEl.scrollLeft = pagesEl.scrollWidth;
+    setStatus(`${pages.length} Seite(n) im Stapel`);
+    updateButtons();
+  }
+
+  function drawOutline(b) {
+    if (!b) { outline.style.display = 'none'; return; }
+    const r = video.getBoundingClientRect();
+    const vw = video.videoWidth, vh = video.videoHeight;
+    // object-fit: cover -> compute the scale and offset used by the video element.
+    const s = Math.max(r.width / vw, r.height / vh);
+    const ox = (r.width - vw * s) / 2, oy = (r.height - vh * s) / 2;
+    const sx = vw / work.width, sy = vh / work.height;
+    const left = ox + b.x0 * sx * s, top = oy + b.y0 * sy * s;
+    const width = (b.x1 - b.x0) * sx * s, height = (b.y1 - b.y0) * sy * s;
+    outline.style.display = 'block';
+    outline.style.left = left + 'px';
+    outline.style.top = top + 'px';
+    outline.style.width = width + 'px';
+    outline.style.height = height + 'px';
+  }
+
+  let busy = false;
+  function loop() {
+    requestAnimationFrame(loop);
+    if (video.readyState < 2 || busy) return;
+    const found = findPaper();
+    box = found;
+    drawOutline(found);
+    if (!autoOn) {
+      hint.textContent = 'Automatik aus – tippe auf „Jetzt aufnehmen“';
+      return;
+    }
+    if (!found) {
+      // Paper removed: allow the next capture.
+      armed = true;
+      stillSince = 0;
+      lastBox = null;
+      hint.textContent = 'Lege ein Blatt flach vor die Kamera';
+      return;
+    }
+    if (!armed) {
+      hint.textContent = 'Seite gespeichert – nimm das Blatt weg für die nächste';
+      return;
+    }
+    if (same(found, lastBox)) {
+      if (!stillSince) stillSince = performance.now();
+      const left = STILL_MS - (performance.now() - stillSince);
+      hint.textContent = left > 0 ? 'Seite erkannt – halte still…' : hint.textContent;
+      if (left <= 0) {
+        armed = false;
+        stillSince = 0;
+        busy = true;
+        addPage(found).finally(() => { busy = false; });
+      }
+    } else {
+      stillSince = 0;
+    }
+    lastBox = found;
+  }
+
+  captureBtn.addEventListener('click', () => {
+    const b = box || fullFrameBox();
+    if (video.readyState < 2) return;
+    addPage(b);
+  });
+
+  autoBtn.addEventListener('click', () => {
+    autoOn = !autoOn;
+    autoBtn.classList.toggle('toggle-on', autoOn);
+    autoBtn.textContent = autoOn ? 'Automatisch' : 'Manuell';
+  });
+
+  clearBtn.addEventListener('click', () => {
+    pages.forEach(p => URL.revokeObjectURL(p.url));
+    pages = [];
+    pagesEl.innerHTML = '';
+    setStatus('Stapel geleert');
+    updateButtons();
+  });
+
+  saveBtn.addEventListener('click', async () => {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const files = pages.map((p, i) => new File([p.blob], `scan-${stamp}-${i + 1}.png`, { type: 'image/png' }));
+    // iPhone: the share sheet lets you save to Dateien (Files) or send them on.
+    if (navigator.canShare && navigator.canShare({ files })) {
+      try {
+        await navigator.share({ files, title: 'Scan' });
+        setStatus(`${files.length} Seite(n) geteilt`);
+        return;
+      } catch (e) {
+        if (e.name === 'AbortError') return;
+      }
+    }
+    // Fallback: open each page so it can be saved with a long-press.
+    files.forEach(f => window.open(URL.createObjectURL(f), '_blank'));
+    setStatus(`${files.length} Seite(n) geöffnet – lange drücken zum Sichern`);
+  });
+
+  document.getElementById('startBtn').addEventListener('click', startCamera);
+
+  // Start right away on browsers that allow it without a tap.
+  startCamera();
+})();
+</script>
+</body>
+</html>
