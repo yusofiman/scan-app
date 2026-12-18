@@ -63,7 +63,7 @@ fn scans_dir() -> PathBuf {
 }
 
 fn save_png(img: &ColorImage, path: &PathBuf) {
-    let [w, h] = img.size;
+    let [w, h] = img.size();
     match image::RgbaImage::from_raw(w as u32, h as u32, img.as_raw().to_vec()) {
         Some(buf) => {
             if let Err(e) = buf.save(path) {
@@ -185,7 +185,9 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
         // Keep drawing even when the window is not focused, so checks always get a picture.
         ctx.request_repaint_after(Duration::from_millis(33));
 
@@ -211,7 +213,7 @@ impl eframe::App for App {
         }
 
         let (mut capture, mut save, mut clear) = (false, false, false);
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+        egui::Panel::top("top").show_inside(ui, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.heading("Scan");
@@ -224,7 +226,7 @@ impl eframe::App for App {
             ui.add_space(8.0);
         });
 
-        egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
+        egui::Panel::bottom("bottom").show_inside(ui, |ui| {
             ui.add_space(6.0);
             ui.label(self.hint());
             if self.auto_on && self.found.is_some() && self.auto.armed() {
@@ -254,7 +256,7 @@ impl eframe::App for App {
             ui.add_space(6.0);
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
             let area = ui.available_rect_before_wrap();
             ui.painter().rect_filled(area, 12.0, Color32::BLACK);
             if let Some(tex) = &self.preview {
